@@ -1,5 +1,4 @@
 
-import os
 import time
 from typing import Callable, Dict, Any, Optional
 
@@ -7,14 +6,6 @@ from groq import Groq
 
 
 class LearningWorkflow:
-    """
-    Five-stage AI workflow:
-    1. Planning
-    2. Content Generation
-    3. Assessment
-    4. Review
-    5. Refinement
-    """
 
     def __init__(
         self,
@@ -22,6 +13,7 @@ class LearningWorkflow:
         model: str = "openai/gpt-oss-120b",
         max_retries: int = 2
     ):
+
         if not api_key:
             raise ValueError("Groq API key is missing.")
 
@@ -32,17 +24,53 @@ class LearningWorkflow:
         self.context = {}
         self.stage_outputs = {}
 
-    # -------------------------------------------------
-    # SHARED AI CALL FUNCTION
-    # -------------------------------------------------
+    # =================================================
+    # CONTEXT COMPRESSION
+    # =================================================
 
-    def call_ai(self, system_prompt, user_prompt):
+    @staticmethod
+    def compact(text, max_chars=5000):
+
+        if not text:
+            return ""
+
+        text = str(text)
+
+        if len(text) <= max_chars:
+            return text
+
+        half = max_chars // 2
+
+        return (
+            text[:half]
+            + "\n\n[... CONTENT COMPRESSED TO SAVE TOKENS ...]\n\n"
+            + text[-half:]
+        )
+
+    # =================================================
+    # SHARED AI CALL WITH ADAPTIVE RETRIES
+    # =================================================
+
+    def call_ai(
+        self,
+        system_prompt,
+        user_prompt,
+        max_tokens=1800
+    ):
+
+        # Limit the initial user context
+        user_prompt = self.compact(
+            user_prompt,
+            max_chars=14000
+        )
 
         for attempt in range(self.max_retries + 1):
 
             try:
+
                 response = self.client.chat.completions.create(
                     model=self.model,
+
                     messages=[
                         {
                             "role": "system",
@@ -53,8 +81,11 @@ class LearningWorkflow:
                             "content": user_prompt
                         }
                     ],
-                    temperature=0.5,
-                    max_completion_tokens=6000
+
+                    temperature=0.4,
+
+                    # Smaller output budget
+                    max_completion_tokens=max_tokens
                 )
 
                 result = response.choices[0].message.content
@@ -66,52 +97,89 @@ class LearningWorkflow:
 
             except Exception as error:
 
-                if attempt == self.max_retries:
+                error_message = str(error).lower()
+
+                is_large_request = (
+                    "413" in error_message
+                    or "request too large" in error_message
+                    or "requested" in error_message
+                    and "tpm" in error_message
+                )
+
+                is_rate_limit = (
+                    "429" in error_message
+                    or "rate_limit" in error_message
+                    or "rate limit" in error_message
+                )
+
+                if attempt >= self.max_retries:
+
                     raise RuntimeError(
                         f"AI generation failed after "
-                        f"{self.max_retries + 1} attempts: {error}"
+                        f"{attempt + 1} attempts: {error}"
                     ) from error
 
-                # Exponential backoff
-                time.sleep(2 ** attempt)
+                if is_large_request:
 
-    # -------------------------------------------------
+                    # Reduce context and output budget
+                    user_prompt = self.compact(
+                        user_prompt,
+                        max_chars=max(3000, int(
+                            len(user_prompt) * 0.55
+                        ))
+                    )
+
+                    max_tokens = max(
+                        700,
+                        int(max_tokens * 0.65)
+                    )
+
+                    time.sleep(2)
+
+                elif is_rate_limit:
+
+                    # Give the API time to recover
+                    time.sleep(10 * (attempt + 1))
+
+                else:
+
+                    time.sleep(2 ** attempt)
+
+    # =================================================
     # STAGE 1: PLANNING AGENT
-    # -------------------------------------------------
+    # =================================================
 
     def planning_agent(self):
 
         system_prompt = """
-        You are an expert educational planner and learning strategist.
+        You are an expert educational planner.
 
-        Your responsibility is to design a realistic, structured,
-        personalized learning roadmap.
+        Create a personalized and realistic learning roadmap.
 
-        Analyze the learner's profile carefully.
-
-        Your output must include:
+        Include:
 
         1. Learning objectives
         2. Prerequisites
         3. Required tools and technologies
         4. Learning modules
         5. Module-wise topics
-        6. Estimated time for every module
-        7. Practical learning activities
-        8. Milestones
+        6. Estimated duration
+        7. Practical exercises
+        8. Mini projects
         9. Weekly study schedule
-        10. Final learning outcomes
+        10. Learning milestones
+        11. Expected outcomes
 
-        Important:
+        Rules:
+
         - Respect the learner's current level.
-        - Respect the available study hours.
-        - Respect the completion deadline.
+        - Respect available study hours.
+        - Follow the completion deadline.
         - Prioritize practical learning.
+        - Follow a logical learning sequence.
         - Make the roadmap achievable.
-        - Do not include unnecessary advanced topics.
-        - Ensure the modules follow a logical sequence.
 
-        Return a detailed, well-structured Markdown plan.
+        Return structured Markdown.
         """
 
         user_prompt = f"""
@@ -120,161 +188,177 @@ class LearningWorkflow:
         {self.context['profile']}
 
         TOTAL AVAILABLE STUDY HOURS:
+
         {self.context['total_hours']}
 
-        Create a complete personalized learning plan.
+        Create a complete personalized learning roadmap.
         """
 
-        result = self.call_ai(system_prompt, user_prompt)
+        result = self.call_ai(
+            system_prompt,
+            user_prompt,
+            max_tokens=2200
+        )
 
         self.context["planning"] = result
         self.stage_outputs["Planning"] = result
 
         return result
 
-    # -------------------------------------------------
+    # =================================================
     # STAGE 2: CONTENT GENERATION AGENT
-    # -------------------------------------------------
+    # =================================================
 
     def content_agent(self):
 
         system_prompt = """
         You are an expert educational content creator.
 
-        Your task is to generate a comprehensive study pack
-        based on the learning plan provided by the Planning Agent.
+        Generate practical study materials based on the
+        Planning Agent's roadmap.
 
-        Generate:
+        Include:
 
-        1. Detailed explanations of important topics
-        2. Step-by-step learning instructions
-        3. Practical coding or implementation examples
-        4. Real-world applications
-        5. Hands-on exercises
-        6. Mini projects
-        7. Recommended tools and technologies
+        1. Detailed topic explanations
+        2. Step-by-step instructions
+        3. Practical examples
+        4. Coding or implementation examples where relevant
+        5. Real-world applications
+        6. Hands-on exercises
+        7. Mini projects
         8. Learning resources
 
-        Important:
-        - Follow the exact module sequence in the plan.
-        - Match the learner's knowledge level.
-        - Explain difficult concepts in simple language.
-        - Include practical examples.
-        - Avoid unnecessary repetition.
-        - Do not claim that unverified resources or URLs exist.
-        - Prefer official documentation and established resources.
-        - If unsure about a URL, provide its resource name and
-          search keywords instead of inventing a link.
+        Rules:
 
-        Return organized Markdown content.
+        - Follow the roadmap's module sequence.
+        - Match the learner's knowledge level.
+        - Explain concepts clearly.
+        - Prioritize practical implementation.
+        - Avoid repetition.
+        - Do not invent resource URLs.
+
+        Return structured Markdown.
         """
 
         user_prompt = f"""
         LEARNER PROFILE:
+
         {self.context['profile']}
 
-        PLANNING AGENT OUTPUT:
-        {self.context['planning']}
+        APPROVED LEARNING ROADMAP:
 
-        Generate the learning materials for this roadmap.
+        {self.compact(self.context['planning'], 6500)}
+
+        Generate detailed educational content for the roadmap.
+
+        Prioritize the most important topics and practical work.
         """
 
-        result = self.call_ai(system_prompt, user_prompt)
+        result = self.call_ai(
+            system_prompt,
+            user_prompt,
+            max_tokens=2600
+        )
 
         self.context["content"] = result
         self.stage_outputs["Content Generation"] = result
 
         return result
 
-    # -------------------------------------------------
+    # =================================================
     # STAGE 3: ASSESSMENT AGENT
-    # -------------------------------------------------
+    # =================================================
 
     def assessment_agent(self):
 
         system_prompt = """
         You are an expert educational assessment designer.
 
-        Design assessments based on the provided learning plan
-        and generated learning materials.
+        Design an assessment package using the learning
+        objectives and generated educational materials.
 
         Include:
 
-        1. Module-wise multiple-choice questions.
+        1. Multiple-choice questions.
         2. Short-answer questions.
         3. Practical exercises.
-        4. Coding or implementation assignments where relevant.
+        4. Coding assignments where relevant.
         5. Mini-project evaluation tasks.
-        6. Answer key with explanations.
-        7. Evaluation criteria and marking scheme.
-        8. Final comprehensive assessment.
+        6. Answer keys with explanations.
+        7. Marking criteria.
+        8. Final assessment.
 
-        Important:
-        - Questions must match the learner's level.
-        - Assess concepts actually covered in the materials.
-        - Include practical problem-solving questions.
+        Rules:
+
+        - Match the learner's current level.
+        - Assess only topics covered in the roadmap.
+        - Focus on practical problem-solving.
         - Avoid ambiguous questions.
-        - Provide correct answers and explanations.
-        - Do not assess topics outside the roadmap.
+        - Provide correct answers.
+        - Keep the assessment aligned with the content.
 
-        Return a structured Markdown assessment pack.
+        Return structured Markdown.
         """
+
+        # The assessment agent does not need every lesson
+        # and every explanation in full.
 
         user_prompt = f"""
         LEARNER PROFILE:
+
         {self.context['profile']}
 
-        LEARNING PLAN:
-        {self.context['planning']}
+        LEARNING OBJECTIVES AND ROADMAP:
 
-        GENERATED CONTENT:
-        {self.context['content']}
+        {self.compact(self.context['planning'], 4000)}
 
-        Create a complete assessment package.
+        GENERATED LEARNING MATERIALS:
+
+        {self.compact(self.context['content'], 5500)}
+
+        Create a complete but concise assessment package.
         """
 
-        result = self.call_ai(system_prompt, user_prompt)
+        result = self.call_ai(
+            system_prompt,
+            user_prompt,
+            max_tokens=1800
+        )
 
         self.context["assessment"] = result
         self.stage_outputs["Assessment"] = result
 
         return result
 
-    # -------------------------------------------------
+    # =================================================
     # STAGE 4: REVIEW AGENT
-    # -------------------------------------------------
+    # =================================================
 
     def review_agent(self):
 
         system_prompt = """
         You are a strict educational quality assurance reviewer.
 
-        Review the outputs of the previous three AI agents.
+        Review the complete learning package.
 
         Evaluate:
 
         1. Alignment with learner goals.
-        2. Accuracy and clarity of explanations.
-        3. Completeness of the learning roadmap.
-        4. Logical module sequence.
-        5. Suitability for the learner's current level.
-        6. Feasibility within the available time.
+        2. Accuracy and clarity.
+        3. Roadmap completeness.
+        4. Logical topic sequence.
+        5. Learning-level suitability.
+        6. Time feasibility.
         7. Practical learning opportunities.
         8. Assessment quality.
-        9. Consistency between lessons and assessments.
-        10. Missing topics, gaps and unnecessary content.
-
-        Identify specific problems and suggest corrections.
-
-        Do not automatically approve content just because
-        another AI agent generated it.
+        9. Content-assessment consistency.
+        10. Missing topics and unnecessary content.
 
         Return:
 
         # Quality Review
 
-        ## Overall Quality
-        Score out of 10.
+        ## Overall Quality Score (out of 10)
 
         ## Strengths
 
@@ -285,121 +369,126 @@ class LearningWorkflow:
         ## Required Corrections
 
         ## Final Review Decision
+
         APPROVED or NEEDS IMPROVEMENT.
+
+        Be critical and provide specific feedback.
         """
 
         user_prompt = f"""
         LEARNER PROFILE:
+
         {self.context['profile']}
 
-        PLANNING OUTPUT:
-        {self.context['planning']}
+        LEARNING ROADMAP:
 
-        CONTENT OUTPUT:
-        {self.context['content']}
+        {self.compact(self.context['planning'], 3500)}
 
-        ASSESSMENT OUTPUT:
-        {self.context['assessment']}
+        GENERATED CONTENT:
 
-        Review the entire study pack.
+        {self.compact(self.context['content'], 4500)}
+
+        ASSESSMENT:
+
+        {self.compact(self.context['assessment'], 3000)}
+
+        Review the complete study pack.
         """
 
-        result = self.call_ai(system_prompt, user_prompt)
+        result = self.call_ai(
+            system_prompt,
+            user_prompt,
+            max_tokens=1400
+        )
 
         self.context["review"] = result
         self.stage_outputs["Review"] = result
 
         return result
 
-    # -------------------------------------------------
+    # =================================================
     # STAGE 5: REFINEMENT AGENT
-    # -------------------------------------------------
+    # =================================================
 
     def refinement_agent(self):
 
         system_prompt = """
-        You are a senior instructional designer and educational
-        content refinement specialist.
+        You are a senior instructional designer.
 
-        Your responsibility is to produce the FINAL personalized
-        study pack.
+        Produce the FINAL personalized study pack.
 
-        You will receive:
-        - Learner profile
-        - Learning plan
-        - Generated educational content
-        - Assessments
-        - Quality review and corrections
+        Incorporate the review feedback and improve the
+        previous agents' outputs.
 
-        Your tasks:
+        Your final study pack must include:
 
-        1. Incorporate all important review feedback.
-        2. Correct identified inconsistencies.
-        3. Fill missing learning gaps.
-        4. Improve explanations.
-        5. Ensure the schedule is realistic.
-        6. Align assessments with learning materials.
-        7. Remove unnecessary repetition.
-        8. Ensure the final pack follows the learner's goals.
+        1. Learner Profile
+        2. Learning Objectives
+        3. Prerequisites
+        4. Complete Learning Roadmap
+        5. Detailed Learning Materials
+        6. Practical Exercises
+        7. Projects
+        8. Learning Resources
+        9. Assessments and Answer Keys
+        10. Weekly Study Schedule
+        11. Final Evaluation Criteria
+        12. Expected Learning Outcomes
 
-        FINAL OUTPUT STRUCTURE:
+        Rules:
 
-        # Personalized Study Pack
-
-        ## 1. Learner Profile
-        ## 2. Learning Objectives
-        ## 3. Prerequisites
-        ## 4. Complete Learning Roadmap
-        ## 5. Detailed Learning Materials
-        ## 6. Practical Exercises
-        ## 7. Projects
-        ## 8. Learning Resources
-        ## 9. Assessments and Answer Keys
-        ## 10. Weekly Study Schedule
-        ## 11. Final Evaluation Criteria
-        ## 12. Expected Learning Outcomes
-
-        IMPORTANT:
-        - Produce a complete, polished study pack.
-        - Do not simply summarize previous outputs.
-        - Apply the review feedback.
-        - Preserve useful details from the generated content.
+        - Apply important review corrections.
+        - Preserve useful educational content.
+        - Fill identified learning gaps.
+        - Keep the schedule realistic.
+        - Align assessments with lessons.
+        - Avoid unnecessary repetition.
         - Do not invent resource URLs.
-        - Use clear Markdown formatting.
+        - Produce a complete, polished study pack.
+
+        Return structured Markdown.
         """
 
         user_prompt = f"""
         LEARNER PROFILE:
+
         {self.context['profile']}
 
-        TOTAL AVAILABLE STUDY HOURS:
-        {self.context['total_hours']}
-
         PLANNING:
-        {self.context['planning']}
+
+        {self.compact(self.context['planning'], 3500)}
 
         CONTENT:
-        {self.context['content']}
+
+        {self.compact(self.context['content'], 5000)}
 
         ASSESSMENT:
-        {self.context['assessment']}
+
+        {self.compact(self.context['assessment'], 3000)}
 
         REVIEW FEEDBACK:
-        {self.context['review']}
 
-        Refine everything into one complete final study pack.
+        {self.compact(self.context['review'], 2000)}
+
+        Produce the final refined personalized study pack.
+
+        Preserve the important details from every stage.
         """
 
-        result = self.call_ai(system_prompt, user_prompt)
+        result = self.call_ai(
+            system_prompt,
+            user_prompt,
+            max_tokens=2800
+        )
 
         self.context["final"] = result
         self.stage_outputs["Final Study Pack"] = result
 
         return result
 
-    # -------------------------------------------------
+    # =================================================
     # MAIN WORKFLOW ORCHESTRATOR
-    # -------------------------------------------------
+    # =================================================
 
     def run_workflow(
         self,
@@ -435,6 +524,7 @@ class LearningWorkflow:
                     )
 
                 try:
+
                     stage_function()
 
                     if progress_callback:
