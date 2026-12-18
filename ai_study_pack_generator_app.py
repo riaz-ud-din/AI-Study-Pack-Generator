@@ -196,8 +196,8 @@ with st.form("learning_form"):
 
         study_days = st.selectbox(
             "Study days per week",
-            [5, 6, 7],
-            index=1
+            [1, 2, 3, 4, 5, 6, 7],
+            index=5
         )
 
     goals = st.text_area(
